@@ -4,7 +4,7 @@
 
 **Goal:** Call a free weather API for my city, check the reply against a Pydantic model, save it to a JSON file and read it back.
 
-**Result:** [Practice/weather.py](Practice/weather.py) fetches the current weather for Delhi from [Open-Meteo](https://open-meteo.com), validates it into a `Forecast` model (time, temperature, wind speed), saves it to [Practice/forecast.json](Practice/forecast.json), reads the file back and confirms that the two copies are identical.
+**Result:** [Practice/weather.py](Practice/weather.py) fetches the current weather for Meerut from [Open-Meteo](https://open-meteo.com), prints the raw reply, validates the `current` block into a `Forecast` model (temperature, wind speed, time), saves it to [Practice/forecast.json](Practice/forecast.json) and reads the file back into the same model.
 
 ## Day 2 in short
 
@@ -14,6 +14,7 @@
 - Look at the real JSON before writing code that reads it. I guessed a key name (`current_weather`) and a unit (`m/s`), and both were wrong.
 - A Pydantic model describes what the data should look like. Bad data fails right away with a clear `ValidationError` instead of causing a confusing bug later.
 - `model_dump_json()` and `model_validate_json()` save a model to a JSON file and load it back, `datetime` included.
+- `validation_alias` lets a field read the API's name (`temperature_2m`) under a shorter Python name (`temperature`). The saved file uses the short name, so the model needs `validate_by_name=True` to load it back.
 - Python runs the file **on disk**. If an edit isn't saved, Python doesn't see it.
 
 ## Contents
@@ -44,74 +45,100 @@ Run it from inside `Practice`. The script writes `forecast.json` to the folder y
 
 ```python
 class Forecast(BaseModel):
-    time: datetime
-    temperature_2m: float
-    wind_speed_10m: float
+
+    model_config = ConfigDict(validate_by_name=True)
+
+    temperature: float = Field(
+        validation_alias="temperature_2m"
+    )
+
+    wind_speed: float = Field(
+        validation_alias="wind_speed_10m",
+        ge=0
+    )
+
+    time: str
 ```
 
-- Each line is a field name plus the type it must have.
-- The names must match the JSON keys **exactly** (`temperature_2m`, not `temperature`), or Pydantic won't find the values.
-- `time` arrives as the text `"2026-12-09T19:00"`. Because the field type is `datetime`, Pydantic turns that text into a real date and time.
+- Each field is a name plus the type it must have.
+- `validation_alias="temperature_2m"` reads the value from the API's key `temperature_2m` and stores it as `forecast.temperature`. Without an alias, the field name would have to match the JSON key **exactly**.
+- `ge=0` ("greater than or equal to 0") rejects a negative wind speed.
+- `time` is a plain `str`, so it stays as the text `"2026-12-16T14:30"`. With the type `datetime`, Pydantic would turn it into a real date and time.
+- `model_config = ConfigDict(validate_by_name=True)` lets the model also accept the field names `temperature` and `wind_speed`. Step 4 needs this: see [Field aliases: the saved file must load back](#9-field-aliases-the-saved-file-must-load-back).
 
 ### 2. Ask Open-Meteo for the current weather
 
 ```python
 url = "https://api.open-meteo.com/v1/forecast"
+
 params = {
-    "latitude": 28.65195,
-    "longitude": 77.23149,
-    "current": "temperature_2m,wind_speed_10m",
-    "timezone": "Asia/Kolkata",
+    "latitude": 28.9845,
+    "longitude": 77.7064,
+    "current": "temperature_2m,wind_speed_10m"
 }
 
-response = requests.get(url, params=params, timeout=10)
+response = requests.get(
+    url,
+    params=params,
+    timeout=15
+)
+
+response.raise_for_status()
 ```
 
 | Parameter | Meaning |
 |---|---|
-| `latitude`, `longitude` | Where. These are Delhi's coordinates, from the geocoding API |
+| `latitude`, `longitude` | Where. These are Meerut's coordinates |
 | `current` | Which current values I want, separated by commas |
-| `timezone` | Give times in Indian time instead of GMT |
 
-`requests` turns the `params` dictionary into `?latitude=28.65195&longitude=...` for me. `timeout=10` is a setting for `requests.get()` itself, not part of the URL. It stops the script from waiting more than 10 seconds.
+- `requests` turns the `params` dictionary into `?latitude=28.9845&longitude=...` for me.
+- `timeout=15` is a setting for `requests.get()` itself, not part of the URL. It stops the script from waiting more than 15 seconds.
+- `raise_for_status()` raises an `HTTPError` if the status is an error (4xx or 5xx), so the script stops before it reads a bad reply.
+- There's no `timezone` parameter, so `time` is in GMT: `14:30` GMT is `20:00` in India.
 
 ### 3. Validate the `current` block
 
 ```python
-if response.status_code == 200:
-    data = response.json()
-    forecast = Forecast(**data["current"])
+data = response.json()
+
+print(json.dumps(data, indent=4))
+
+current_weather = data["current"]
+
+forecast = Forecast.model_validate(current_weather)
 ```
 
-- `response.text` is the raw JSON as one long string. `response.json()` turns it into a Python dictionary.
+- `response.json()` turns the raw JSON text into a Python dictionary.
+- `json.dumps(data, indent=4)` prints the whole reply as indented JSON, so I can see the real keys before relying on them.
 - The values I want are inside the `"current"` part of the reply.
-- `**` unpacks the dictionary into keyword arguments, so this is the same as `Forecast(time=..., temperature_2m=..., ...)`. `Forecast.model_validate(data["current"])` does the same job.
+- `Forecast.model_validate(...)` checks the dictionary and builds a `Forecast`. It reads `temperature_2m` and `wind_speed_10m` through the aliases and ignores `interval`, which the model doesn't list.
 
 ### 4. Save to a file and read it back
 
 ```python
-with open("forecast.json", "w", encoding="utf-8") as f:
-    f.write(forecast.model_dump_json(indent=2))
+json_data = forecast.model_dump_json(indent=4)
 
-with open("forecast.json", "r", encoding="utf-8") as f:
-    loaded_forecast = Forecast.model_validate_json(f.read())
+with open("forecast.json", "w", encoding="utf-8") as file:
+    file.write(json_data)
 
-print(f"Same as original? {forecast == loaded_forecast}")
+with open("forecast.json", "r", encoding="utf-8") as file:
+    saved_data = file.read()
+
+saved_forecast = Forecast.model_validate_json(saved_data)
 ```
 
-- `model_dump_json(indent=2)` turns the model into neatly indented JSON text. The `datetime` becomes the string `"2026-12-09T19:00:00"`.
-- `model_validate_json(...)` does the reverse: it checks the text and builds a `Forecast` again, with `time` as a `datetime` once more.
+- `model_dump_json(indent=4)` turns the model into indented JSON text. It writes the **field names** (`temperature`, `wind_speed`), not the API's names.
+- `model_validate_json(...)` does the reverse: it checks the text and builds a `Forecast` again. This works only because of `validate_by_name=True`. Without it, the model looks only for `temperature_2m` and `wind_speed_10m`, and those keys aren't in the file.
 - `with open(...)` closes the file by itself, even if something goes wrong. In [learning.py](learning.py) I still called `.close()` by hand.
 - `"w"` creates the file, or **overwrites** it if it already exists.
-- `True` at the end means the saved and reloaded copies are identical.
 
 The saved file:
 
 ```json
 {
-  "time": "2026-12-09T19:00:00",
-  "temperature_2m": 19.1,
-  "wind_speed_10m": 4.8
+    "temperature": 12.6,
+    "wind_speed": 9.0,
+    "time": "2026-12-16T14:30"
 }
 ```
 
@@ -167,9 +194,9 @@ Two mistakes came from guessing instead of looking at the reply:
 
 | Situation | What happens |
 |---|---|
-| Correct data | Builds the object; I use `forecast.temperature_2m` instead of `data["current"]["temperature_2m"]` |
+| Correct data | Builds the object; I use `forecast.temperature` instead of `data["current"]["temperature_2m"]` |
 | Text that looks like a number (`"19.1"`) | Converted to the float `19.1` |
-| ISO date text (`"2026-12-09T19:00"`) | Converted to a `datetime` |
+| ISO date text (`"2026-12-09T19:00"`) in a `datetime` field | Converted to a `datetime` |
 | Extra keys the model doesn't list (`interval`) | Ignored by default |
 | Wrong data (`"hot"` as a temperature) | Raises `ValidationError`, naming the field, the reason and the bad value |
 
@@ -190,13 +217,28 @@ Without the model, `"hot"` would have been passed along until some later calcula
 - `encoding="utf-8"` is a good habit on Windows, where the default encoding isn't always UTF-8.
 - A bare filename like `"forecast.json"` is relative to the folder I run Python from.
 
-### 9. Editor and Windows gotchas
+### 9. Field aliases: the saved file must load back
+
+I renamed the fields to `temperature` and `wind_speed` and used `validation_alias` to point them at the API's `temperature_2m` and `wind_speed_10m`. Reading from the API worked, but reading my own saved file back failed with `Field required` for `temperature_2m` and `wind_speed_10m` (full output in [Proof 6](#6-field-aliases-without-validate_by_name-reading-the-file-back-fails)).
+
+| Step | Keys in the data | Result |
+|---|---|---|
+| API → `model_validate` | `temperature_2m`, `wind_speed_10m` | Works: they match the aliases |
+| `model_dump_json` → file | `temperature`, `wind_speed` | Saved under the field names |
+| File → `model_validate_json` | `temperature`, `wind_speed` | Fails: only the aliases are accepted |
+
+- `validation_alias` only changes how data is **read**. By default, a field with an alias accepts only the alias, not its own name.
+- `model_dump_json()` **writes** the field names, so the file didn't use the names the model reads.
+- The fix is one line in the model: `model_config = ConfigDict(validate_by_name=True)`. Now the model accepts either name.
+- Older tutorials use `populate_by_name=True`. It does the same job, but since Pydantic 2.11 `validate_by_name` is the recommended name.
+
+### 10. Editor and Windows gotchas
 
 - **Save before running.** I edited `weather.py`, ran it, and got the old error twice, because the changes weren't saved. VS Code shows a **●** on the tab of an unsaved file. *File → Auto Save* prevents this.
 - **Don't name a script after a library.** A file called `requests.py` or `json.py` would be imported instead of the real library.
 - **`°C` may show as `�C`.** Some Windows terminals can't display the degree sign. The data is fine; only the display is wrong.
 
-### 10. Git
+### 11. Git
 
 - The `.gitignore` at the root of the repo applies to every subfolder, so `Day-02/Practice/.venv/` and `__pycache__/` were left out without another `.gitignore`.
 - `git status` before committing shows what will go in. I committed only the Day 2 files and left an unrelated change for a separate commit.
@@ -229,7 +271,7 @@ A `Patient` model with more field types than `Forecast`:
 
 ## Proof: terminal output
 
-All output below is from real runs on 9 December 2026.
+Outputs 1 to 5 are from real runs on 9 December 2026. Outputs 6 and 7 are from real runs of the version with field aliases, before and after the fix.
 
 ### 1. First geocoding search: status 200, but no results
 
@@ -263,7 +305,7 @@ Traceback (most recent call last):
 KeyError: 'current_weather'
 ```
 
-### 5. Final version: validate, save, read back
+### 5. First version: validate, save, read back
 
 ```text
 Time: 2026-12-09 19:00:00
@@ -273,3 +315,70 @@ Saved to forecast.json
 Loaded back: time=datetime.datetime(2026, 12, 9, 19, 0) temperature_2m=19.1 wind_speed_10m=4.8
 Same as original? True
 ```
+
+### 6. Field aliases without `validate_by_name`: reading the file back fails
+
+The end of the output. Fetching, validating and saving worked; loading the saved file did not:
+
+```text
+Forecast successfully saved to forecast.json!
+Traceback (most recent call last):
+  ...
+    saved_forecast = Forecast.model_validate_json(saved_data)
+  ...
+pydantic_core._pydantic_core.ValidationError: 2 validation errors for Forecast
+temperature_2m
+  Field required [type=missing, input_value={'temperature': 12.6, 'wi...me': '2026-12-16T14:30'}, input_type=dict]
+    For further information visit https://errors.pydantic.dev/2.14/v/missing
+wind_speed_10m
+  Field required [type=missing, input_value={'temperature': 12.6, 'wi...me': '2026-12-16T14:30'}, input_type=dict]
+    For further information visit https://errors.pydantic.dev/2.14/v/missing
+```
+
+### 7. Final version with `validate_by_name=True`
+
+```text
+========== RAW API RESPONSE ==========
+{
+    "latitude": 28.998241,
+    "longitude": 77.71789,
+    "generationtime_ms": 0.04565715789794922,
+    "utc_offset_seconds": 0,
+    "timezone": "GMT",
+    "timezone_abbreviation": "GMT",
+    "elevation": 227.0,
+    "current_units": {
+        "time": "iso8601",
+        "interval": "seconds",
+        "temperature_2m": "°C",
+        "wind_speed_10m": "km/h"
+    },
+    "current": {
+        "time": "2026-12-16T14:30",
+        "interval": 900,
+        "temperature_2m": 12.6,
+        "wind_speed_10m": 9.0
+    }
+}
+
+========== VALIDATED FORECAST ==========
+temperature=12.6 wind_speed=9.0 time='2026-12-16T14:30'
+
+========== WEATHER DETAILS ==========
+Temperature: 12.6 °C
+Wind Speed: 9.0 km/h
+Time: 2026-12-16T14:30
+
+Forecast successfully saved to forecast.json!
+
+========== DATA READ FROM JSON FILE ==========
+temperature=12.6 wind_speed=9.0 time='2026-12-16T14:30'
+
+Temperature: 12.6 °C
+Wind Speed: 9.0 km/h
+Time: 2026-12-16T14:30
+
+========== PROGRAM COMPLETED SUCCESSFULLY ==========
+```
+
+`json.dumps` writes the degree sign as `°`, because it escapes non-ASCII characters by default. `json.dumps(data, indent=4, ensure_ascii=False)` would print `°C`.
