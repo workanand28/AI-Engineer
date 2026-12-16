@@ -1,11 +1,9 @@
 import time
-
 import requests
 from dotenv import dotenv_values
 
 URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
 HEADERS = {"x-goog-api-key": dotenv_values()["GEMINI_API_KEY"]}  # the key comes from the .env file
-
 TAGLINE = "Write a tagline for a coffee shop. Reply with the tagline only."
 YEARS = {"Battle of Plassey": "1757", "Treaty of Westphalia signed": "1648", "Discovery of Neptune": "1846",
          "First ascent of K2": "1954", "Partition of Bengal": "1905", "Tata Group founded": "1868",
@@ -23,17 +21,19 @@ SETTINGS = [  # (name, prompt, sampling settings). Gemini calls top_p "topP".
 
 
 def ask(prompt, settings):
-    """Send one prompt and time it. Retry while the model is busy (503) or rate-limited (429)."""
+    """Send one prompt. Retry if the model is busy (503), rate-limited (429) or the connection drops."""
     body = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {**settings, "maxOutputTokens": 200}}
     for attempt in range(5):
-        start = time.perf_counter()
-        response = requests.post(URL, headers=HEADERS, json=body, timeout=60)
-        seconds = time.perf_counter() - start
-        if response.status_code not in (429, 503):
-            response.raise_for_status()  # any other error stops the script
-            data = response.json()
-            reply = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-            return reply, seconds, data["usageMetadata"]["promptTokenCount"], data["usageMetadata"]["candidatesTokenCount"]
+        try:
+            response = requests.post(URL, headers=HEADERS, json=body, timeout=60)
+            if response.status_code not in (429, 503):
+                response.raise_for_status()  # any other error stops the script
+                data = response.json()
+                reply = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                usage = data["usageMetadata"]  # elapsed = time from sending the request to getting the reply
+                return reply, response.elapsed.total_seconds(), usage["promptTokenCount"], usage["candidatesTokenCount"]
+        except (requests.ConnectionError, requests.Timeout):
+            pass  # the connection dropped: wait, then try again
         time.sleep(2 ** attempt)  # wait 1, 2, 4, 8, 16 seconds
     raise SystemExit("The model is too busy. Try again in a few minutes.")
 
